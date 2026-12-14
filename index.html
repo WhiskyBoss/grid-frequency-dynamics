@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>電網頻率動態 Grid Frequency Dynamics</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:#0b1220;color:#e8eef7}
+header{padding:22px 18px 8px;max-width:1100px;margin:auto}h1{margin:0;font-size:clamp(24px,5vw,40px)}h1 span{color:#fbbf24;font-size:.55em;display:block;letter-spacing:.08em}
+.sub{color:#a8b6c8;line-height:1.6}main{max-width:1100px;margin:auto;padding:12px 16px 30px;display:grid;gap:14px}
+.card{background:#131e33;border:1px solid #263650;border-radius:16px;padding:16px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+label{font-size:13px;color:#a8b6c8;display:grid;gap:6px}input[type=range]{width:100%;accent-color:#fbbf24}select,button{background:#1c2b47;color:#fff;border:1px solid #38507a;border-radius:10px;padding:10px}
+button{cursor:pointer;font-weight:700}button.primary{background:#f59e0b;color:#111;border:0}.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.kpi{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}.kpi div{background:#0e1830;border-radius:12px;padding:12px}.kpi b{font-size:22px;display:block;color:#fde68a}.kpi small{color:#93a7c0}
+canvas{width:100%;height:320px;display:block;background:#0a1428;border-radius:12px}table{width:100%;border-collapse:collapse;font-size:13px}td,th{padding:7px;border-bottom:1px solid #263650;text-align:right}td:first-child,th:first-child{text-align:left}
+.note{color:#fcd34d;font-size:13px;line-height:1.6}footer{max-width:1100px;margin:auto;padding:0 18px 28px;color:#8496ae;font-size:12px;line-height:1.7}
+.badge{display:inline-block;background:#78350f;color:#fde68a;border-radius:999px;padding:2px 9px;font-size:12px}
+@media(max-width:600px){canvas{height:250px}}
+</style></head><body>
+<header><h1>⚡ 電網頻率動態 <span>GRID FREQUENCY DYNAMICS</span></h1>
+<p class="sub">多機聚合等值搖擺方程式：機組跳機後，慣量決定初始 RoCoF，調速器下垂與負載阻尼決定頻率最低點（nadir）與穩態，低頻卸載（UFLS）是最後防線。 <span class="badge">教學模型 · 示意參數</span></p></header>
+<main>
+<section class="card"><div class="row" id="presets">
+<button data-preset="base">🏭 傳統電網</button><button data-preset="renew">🌬️ 高再生能源・低慣量</button><button data-preset="island">🏝️ 離島小系統</button>
+</div><br><div class="grid">
+<label>跳機量 ΔP <b id="vTrip"></b><input id="trip" type="range" min="100" max="3000" step="50" value="1200"></label>
+<label>慣量倍率（H 縮放）<b id="vInertia"></b><input id="inertia" type="range" min="0.25" max="2" step="0.05" value="1"></label>
+<label>調速器下垂 R <b id="vDroop"></b><input id="droop" type="range" min="2" max="8" step="0.5" value="4"></label>
+<label>負載阻尼 D <b id="vDamp"></b><input id="damp" type="range" min="0" max="3" step="0.1" value="1"></label>
+<label>二次調頻 AGC 增益 <b id="vAgc"></b><input id="agc" type="range" min="0" max="0.05" step="0.005" value="0.01"></label>
+<label>UFLS 低頻卸載<select id="ufls"><option value="1">啟用</option><option value="0">停用</option></select></label>
+</div><br><div class="row"><button class="primary" id="run">▶ 模擬跳機事件（t=1s）</button><span id="status" class="note"></span></div></section>
+
+<section class="card"><div class="kpi">
+<div><small>等值慣量 H<sub>eq</sub></small><b id="kH">—</b><small>秒（系統基準）</small></div>
+<div><small>初始 RoCoF（解析）</small><b id="kRocof">—</b><small>Hz/s</small></div>
+<div><small>頻率最低點 nadir</small><b id="kNadir">—</b><small id="kNadirT">Hz</small></div>
+<div><small>穩態頻率（30s）</small><b id="kSettle">—</b><small>Hz</small></div>
+<div><small>UFLS 卸載</small><b id="kShed">—</b><small>MW</small></div>
+</div></section>
+
+<section class="card"><h3>頻率軌跡 f(t)</h3><canvas id="chart" width="1000" height="360"></canvas>
+<p class="note">紅虛線＝UFLS 段位（59.5 / 59.0 / 58.5 Hz，各延遲 0.15 s 卸載 5% / 8% / 10% 負載，鎖定不復歸）。調速器為一階滯後（Tg+Tt 合併），機組出力上限 +15% 額定（備轉限制，示意）。</p></section>
+
+<section class="card"><h3>機組聚合等值（示意機隊）</h3><div style="overflow:auto"><table id="units"></table></div>
+<p class="sub" id="aggNote"></p></section>
+
+<section class="card"><h3>📐 模型</h3><p class="sub">
+搖擺方程式：<b>2H<sub>eq</sub>/f<sub>0</sub> · df/dt = (P<sub>m</sub>−P<sub>e</sub>)/S<sub>sys</sub> − D·(Δf/f<sub>0</sub>)·(P<sub>load</sub>/S<sub>sys</sub>)</b>，
+其中 H<sub>eq</sub>=ΣH<sub>i</sub>S<sub>i</sub>/S<sub>sys</sub>。初始 RoCoF = −f<sub>0</sub>ΔP/(2H<sub>eq</sub>S<sub>sys</sub>)（調速器尚未動作）。
+每台機調速器：T<sub>i</sub>·dP<sub>mi</sub>/dt = −(Δf/f<sub>0</sub>)/R · S<sub>i</sub> − ΔP<sub>mi</sub>，夾限於備轉上限；AGC 為積分控制補回穩態誤差。RK4 積分，dt=0.01 s。
+本頁為單母線聚合等值，忽略電壓、功角振盪與網路潮流——教學模型，非實際電網參數。</p></section>
+</main>
+<footer>免責聲明：本網站為非營利教育用途之教學模型，所有機組參數、UFLS 段位與事件皆為示意範例，不代表任何實際電力系統，亦不構成運轉、保護設定或投資建議。實際系統請依台電／所屬調度機構正式規範。</footer>
+<script>
+"use strict";
+const F0=60;
+// 示意機隊: name, S(MVA), H(s), T governor+turbine(s), headroom fraction
+const DEFAULT_UNITS=[
+ {name:"核能機組",S:3000,H:6.5,T:8,head:0.03,resp:0.3},
+ {name:"燃煤機組 ×4",S:2200,H:5.0,T:6,head:0.10,resp:1},
+ {name:"燃氣複循環 ×6",S:3600,H:4.0,T:3.5,head:0.15,resp:1},
+ {name:"水力機組",S:1500,H:3.5,T:2.0,head:0.20,resp:1},
+ {name:"風光（變流器）",S:4000,H:0.2,T:0.5,head:0.02,resp:0.2}
+];
+const UFLS=[{f:59.5,frac:0.05,delay:0.15},{f:59.0,frac:0.08,delay:0.15},{f:58.5,frac:0.10,delay:0.15}];
+function aggregate(units){
+ const S=units.reduce((a,u)=>a+u.S,0);
+ const Heq=units.reduce((a,u)=>a+u.H*u.S,0)/S;
+ const Sresp=units.reduce((a,u)=>a+u.S*u.resp,0);
+ const headMW=units.reduce((a,u)=>a+u.S*u.head*u.resp,0);
+ return {Ssys:S,Heq,Sresp,headMW};
+}
+function rocofInitial(tripMW,Heq,Ssys,f0){return -(f0||F0)*tripMW/(2*Heq*Ssys);}
+function simulate(p){
+ p=Object.assign({trip:1200,inertiaScale:1,droop:0.04,damping:1.0,agc:0.01,ufls:true,duration:30,dt:0.01,units:DEFAULT_UNITS,loadMW:null},p||{});
+ const units=p.units, agg=aggregate(units), Ssys=agg.Ssys, Heq=agg.Heq*p.inertiaScale;
+ const load=p.loadMW||Ssys*0.92, dt=p.dt, n=Math.round(p.duration/dt);
+ // state: f, dPm per unit (MW), agc integral (MW), shedMW, ufls timers/state
+ let f=F0, pm=units.map(()=>0), agcMW=0, shed=0;
+ const stageState=UFLS.map(()=>({timer:-1,done:false}));
+ const events=[]; const ts=[],fs=[],pms=[];
+ let nadir=F0,nadirT=0,rocofMeas=null,prevF=F0;
+ function deriv(f_,pm_,agc_,shed_,t){
+   const tripped=t>=1?p.trip:0;
+   const pmTot=pm_.reduce((a,b)=>a+b,0);
+   const dampMW=p.damping*((f_-F0)/F0)*load; // load change (negative when f drops -> relieves)
+   const imbalance=pmTot+agc_+shed_-tripped-dampMW;
+   const df=(F0/(2*Heq*Ssys))*imbalance;
+   const dpm=units.map((u,i)=>{
+     let target=-( (f_-F0)/F0)/p.droop*u.S*u.resp;
+     target=Math.max(-0.2*u.S,Math.min(u.S*u.head,target));
+     // saturating: if at cap and target beyond, no further movement
+     return (target-pm_[i])/u.T;
+   });
+   const dagc=p.agc*Ssys*(-(f_-F0)/F0)*10; // MW/s per pu error scaled (示意)
+   return {df,dpm,dagc:Math.max(-50,Math.min(50,dagc))};
+ }
+ for(let k=0;k<=n;k++){
+   const t=k*dt;
+   ts.push(t);fs.push(f);pms.push(pm.reduce((a,b)=>a+b,0)+agcMW);
+   if(f<nadir){nadir=f;nadirT=t;}
+   if(k===Math.round(1.1/dt)) rocofMeas=(f-prevF)/0.1, prevF=fs[Math.round(1.0/dt)];
+   if(k===n)break;
+   // UFLS logic (discrete, latching, with delay)
+   if(p.ufls)UFLS.forEach((s,i)=>{const st=stageState[i];
+     if(st.done)return;
+     if(f<s.f){ if(st.timer<0)st.timer=0; st.timer+=dt;
+       if(st.timer>=s.delay){st.done=true;const mw=s.frac*load;shed+=mw;events.push({t:+t.toFixed(2),stage:i+1,threshold:s.f,shedMW:mw});}
+     } else st.timer=-1;
+   });
+   // RK4 on [f, pm..., agc]
+   const step=(f_,pm_,agc_,tt)=>deriv(f_,pm_,agc_,shed,tt);
+   const k1=step(f,pm,agcMW,t);
+   const pm2=pm.map((v,i)=>v+k1.dpm[i]*dt/2), k2=step(f+k1.df*dt/2,pm2,agcMW+k1.dagc*dt/2,t+dt/2);
+   const pm3=pm.map((v,i)=>v+k2.dpm[i]*dt/2), k3=step(f+k2.df*dt/2,pm3,agcMW+k2.dagc*dt/2,t+dt/2);
+   const pm4=pm.map((v,i)=>v+k3.dpm[i]*dt),   k4=step(f+k3.df*dt,pm4,agcMW+k3.dagc*dt,t+dt);
+   f+=dt/6*(k1.df+2*k2.df+2*k3.df+k4.df);
+   pm=pm.map((v,i)=>{let nv=v+dt/6*(k1.dpm[i]+2*k2.dpm[i]+2*k3.dpm[i]+k4.dpm[i]);
+     return Math.max(-0.2*units[i].S,Math.min(units[i].S*units[i].head,nv));});
+   agcMW=Math.max(0,Math.min(p.trip,agcMW+dt/6*(k1.dagc+2*k2.dagc+2*k3.dagc+k4.dagc)));
+   if(f<50)f=50; // numerical floor, system collapse region (示意)
+ }
+ const settling=fs[fs.length-1];
+ return {t:ts,f:fs,pm:pms,nadir,nadirT,settling,Heq,Ssys,loadMW:load,
+   rocof:rocofInitial(p.trip,Heq,Ssys),shedMW:shed,uflsEvents:events,agg,params:p};
+}
+// ---- UI ----
+const $=id=>typeof document!=="undefined"?document.getElementById(id):null;
+let last=null;
+function readParams(){return{trip:+$("trip").value,inertiaScale:+$("inertia").value,droop:+$("droop").value/100,
+ damping:+$("damp").value,agc:+$("agc").value,ufls:$("ufls").value==="1"};}
+function labels(){const p=readParams();
+ $("vTrip").textContent=p.trip+" MW";$("vInertia").textContent="×"+p.inertiaScale.toFixed(2);
+ $("vDroop").textContent=(p.droop*100).toFixed(1)+"%";$("vDamp").textContent=p.damping.toFixed(1);
+ $("vAgc").textContent=p.agc.toFixed(3);}
+function draw(r){
+ const c=$("chart");if(!c||!c.getContext)return;let ctx;try{ctx=c.getContext("2d");}catch(e){return;}if(!ctx)return;
+ const W=c.width,H=c.height,pad=52;ctx.clearRect(0,0,W,H);
+ let fmin=Math.min(58.2,Math.floor((r.nadir-0.2)*2)/2),fmax=60.4;
+ const X=t=>pad+(W-pad-14)*t/30, Y=f=>16+(H-56)*(fmax-f)/(fmax-fmin);
+ ctx.strokeStyle="#263650";ctx.fillStyle="#93a7c0";ctx.font="12px system-ui";
+ for(let f=Math.ceil(fmin*2)/2;f<=fmax;f+=0.5){ctx.beginPath();ctx.moveTo(pad,Y(f));ctx.lineTo(W-14,Y(f));ctx.stroke();ctx.fillText(f.toFixed(1),8,Y(f)+4);}
+ for(let t=0;t<=30;t+=5)ctx.fillText(t+"s",X(t)-8,H-14);
+ ctx.setLineDash([6,5]);
+ UFLS.forEach(s=>{if(s.f>fmin){ctx.strokeStyle="#ef4444";ctx.beginPath();ctx.moveTo(pad,Y(s.f));ctx.lineTo(W-14,Y(s.f));ctx.stroke();ctx.fillStyle="#fca5a5";ctx.fillText("UFLS "+s.f,X(24),Y(s.f)-5);}});
+ ctx.setLineDash([]);ctx.strokeStyle="#fbbf24";ctx.lineWidth=2.5;ctx.beginPath();
+ r.t.forEach((t,i)=>{const x=X(t),y=Y(Math.max(fmin,r.f[i]));i?ctx.lineTo(x,y):ctx.moveTo(x,y);});ctx.stroke();ctx.lineWidth=1;
+ ctx.fillStyle="#fff";ctx.beginPath();ctx.arc(X(r.nadirT),Y(Math.max(fmin,r.nadir)),5,0,7);ctx.fill();
+ ctx.fillText("nadir "+r.nadir.toFixed(2)+" Hz @ "+r.nadirT.toFixed(1)+"s",Math.min(W-190,X(r.nadirT)+10),Y(Math.max(fmin,r.nadir))-10);
+ ctx.strokeStyle="#64748b";ctx.beginPath();ctx.moveTo(X(1),16);ctx.lineTo(X(1),H-40);ctx.stroke();ctx.fillStyle="#93a7c0";ctx.fillText("跳機",X(1)+4,28);
+}
+function run(){labels();last=simulate(readParams());const r=last;
+ $("kH").textContent=r.Heq.toFixed(2);$("kRocof").textContent=r.rocof.toFixed(3);
+ $("kNadir").textContent=r.nadir.toFixed(3);$("kNadirT").textContent="Hz @ "+r.nadirT.toFixed(1)+" s";
+ $("kSettle").textContent=r.settling.toFixed(3);$("kShed").textContent=Math.round(r.shedMW);
+ $("status").textContent=r.uflsEvents.length?("⚠️ UFLS 動作："+r.uflsEvents.map(e=>"第"+e.stage+"段 @"+e.t+"s 卸 "+Math.round(e.shedMW)+"MW").join("；")):
+   (r.nadir<59.5?"頻率跌破 59.5 Hz（UFLS 停用或未達延遲）":"✅ 未觸發 UFLS，調速器+阻尼即穩住頻率");
+ draw(r);return r;}
+function renderUnits(){const a=aggregate(DEFAULT_UNITS);
+ $("units").innerHTML="<tr><th>機組</th><th>S (MVA)</th><th>H (s)</th><th>T (s)</th><th>備轉上限</th><th>響應權重</th></tr>"+
+  DEFAULT_UNITS.map(u=>`<tr><td>${u.name}</td><td>${u.S}</td><td>${u.H}</td><td>${u.T}</td><td>${Math.round(u.S*u.head)} MW</td><td>${u.resp}</td></tr>`).join("");
+ $("aggNote").textContent=`聚合等值：S_sys=${a.Ssys} MVA，H_eq=ΣH_iS_i/S_sys=${a.Heq.toFixed(2)} s，可響應容量 ${Math.round(a.Sresp)} MVA，備轉上限合計 ${Math.round(a.headMW)} MW。變流器電源 H≈0 是低慣量問題的根源（除非虛擬慣量控制）。`;}
+const PRESETS={base:{trip:1200,inertia:1,droop:4,damp:1,agc:0.01},
+ renew:{trip:1200,inertia:0.4,droop:5,damp:0.6,agc:0.01},
+ island:{trip:600,inertia:0.55,droop:4,damp:1.2,agc:0.02}};
+if(typeof document!=="undefined"&&$("run")){
+ ["trip","inertia","droop","damp","agc","ufls"].forEach(id=>$(id).addEventListener("input",run));
+ $("run").addEventListener("click",run);
+ document.querySelectorAll("#presets button").forEach(b=>b.addEventListener("click",()=>{
+   const p=PRESETS[b.dataset.preset];Object.keys(p).forEach(k=>{if($(k))$(k).value=p[k];});run();}));
+ renderUnits();run();
+}
+window.__app={F0,DEFAULT_UNITS,UFLS,aggregate,rocofInitial,simulate,getLast:()=>last,run};
+</script></body></html>
